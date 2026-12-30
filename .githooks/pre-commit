@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""提交前：清理暂存的图片、重新 git add，再检查暂存区里的内容。"""
+import os
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+ROOT = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+os.chdir(ROOT)
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from check_images import ALLOWED, check, image_type, read_tags, require_exiftool
+from clean_images import clean
+
+
+def git(*args):
+    return subprocess.check_output(["git", "--literal-pathspecs", *args])
+
+
+def staged_files():
+    names = git("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=AMT", "-z")
+    for raw in filter(None, names.split(b"\0")):
+        path = os.fsdecode(raw)
+        mode = git("ls-files", "-s", "-z", "--", path).split()[0]
+        if mode in (b"100644", b"100755"):
+            yield path
+
+
+def staged_copy(path, tmp, index):
+    folder = os.path.join(tmp, str(index))
+    os.mkdir(folder)
+    copy = os.path.join(folder, os.path.basename(path))
+    with open(copy, "wb") as out:
+        out.write(git("cat-file", "blob", f":{path}"))
+    return copy
+
+
+def main():
+    require_exiftool()
+    failures = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for index, path in enumerate(staged_files()):
+            copy = staged_copy(path, tmp, index)
+            kind = image_type(copy, read_tags(copy))
+            if kind in ALLOWED and os.path.splitext(path)[1].lower() in ALLOWED[kind]:
+                if subprocess.run(["git", "--literal-pathspecs", "diff", "--quiet", "--", path]).returncode:
+                    failures.append(f"{path}: 暂存后又改过，请重新 git add")
+                    continue
+                try:
+                    clean(path)
+                except (RuntimeError, OSError, ValueError) as error:
+                    failures.append(f"{path}: {error}")
+                    continue
+                git("add", "-f", "--", path)
+                os.remove(copy)
+                os.rmdir(os.path.dirname(copy))
+                copy = staged_copy(path, tmp, index)
+            problems = check(copy)
+            if problems:
+                failures.append(f"{path}: {', '.join(problems)}")
+    for line in failures:
+        print(f"pre-commit 不通过 {line}", file=sys.stderr)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
